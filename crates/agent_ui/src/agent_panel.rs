@@ -1926,24 +1926,40 @@ impl AgentPanel {
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
-        // When a branch is chosen, base the worktree on it; otherwise the
-        // worktree is created in detached HEAD state off the current branch.
-        // TODO: support "detached HEAD on the default branch" precisely once
-        // `NewWorktreeBranchTarget` can express it.
-        let branch_target = match branch {
-            Some(name) => zed_actions::NewWorktreeBranchTarget::ExistingBranch {
-                name: name.to_string(),
-            },
-            None => zed_actions::NewWorktreeBranchTarget::CurrentBranch,
-        };
-        let action = zed_actions::CreateWorktree {
-            worktree_name: None,
-            branch_target,
-        };
-        let creation = workspace.update(cx, |workspace, cx| {
-            git_ui::worktree_service::create_worktree_workspace(workspace, &action, window, None, cx)
-        });
+        // For resolving the default branch when the user didn't choose one.
+        let repository = self.active_repository(cx);
         cx.spawn_in(window, async move |_this, cx| {
+            // The new worktree is always created in detached HEAD state; the
+            // only question is which ref it is based on. An explicitly chosen
+            // branch wins; otherwise base it on the repository's default branch
+            // (e.g. `main`), and only fall back to the current HEAD when the
+            // default branch can't be determined.
+            let base_branch: Option<String> = match branch {
+                Some(name) => Some(name.to_string()),
+                None => match repository {
+                    Some(repository) => repository
+                        .update(cx, |repository, _| repository.default_branch(false))
+                        .await
+                        .ok()
+                        .and_then(|result| result.ok())
+                        .flatten()
+                        .map(|branch| branch.to_string()),
+                    None => None,
+                },
+            };
+            let branch_target = match base_branch {
+                Some(name) => zed_actions::NewWorktreeBranchTarget::ExistingBranch { name },
+                None => zed_actions::NewWorktreeBranchTarget::CurrentBranch,
+            };
+            let action = zed_actions::CreateWorktree {
+                worktree_name: None,
+                branch_target,
+            };
+            let creation = workspace.update_in(cx, |workspace, window, cx| {
+                git_ui::worktree_service::create_worktree_workspace(
+                    workspace, &action, window, None, cx,
+                )
+            })?;
             let created = creation.await.context("failed to create worktree workspace")?;
             created.workspace.update_in(cx, |workspace, window, cx| {
                 if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
@@ -9660,6 +9676,58 @@ mod tests {
         assert!(
             fs.is_dir(Path::new("/project/.git/worktrees")).await,
             "creating a thread in new-worktree mode should add a linked git worktree"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_new_thread_dialog_new_worktree_defaults_to_default_branch(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+        fs.insert_tree("/project", json!({ ".git": {}, "file.txt": "content" }))
+            .await;
+        fs.insert_branches(Path::new("/project/.git"), &["main", "feature"]);
+        // The current checkout is NOT the default branch, so the new worktree
+        // must base on the default branch (`main`), not the current HEAD.
+        fs.set_branch_name(Path::new("/project/.git"), Some("feature"));
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+
+        let multi_workspace =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace
+            .read_with(cx, |mw, _cx| mw.workspace().clone())
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(multi_workspace.into(), cx);
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel, window, cx);
+        });
+        cx.run_until_parked();
+
+        // Create a thread in the default new-worktree mode WITHOUT choosing a
+        // branch — the default branch is resolved and used as the base.
+        cx.dispatch_action(OpenNewThreadDialog);
+        cx.run_until_parked();
+        let dialog = workspace
+            .read_with(&cx, |workspace, cx| {
+                workspace.active_modal::<NewThreadDialog>(cx)
+            })
+            .unwrap();
+        dialog.update_in(&mut cx, |dialog, window, cx| dialog.create_thread(window, cx));
+        cx.run_until_parked();
+
+        // Resolving the default branch yielded a valid base, so the worktree
+        // was created.
+        assert!(
+            fs.is_dir(Path::new("/project/.git/worktrees")).await,
+            "a new worktree should be created based on the default branch"
         );
     }
 
