@@ -23,6 +23,7 @@ mod message_editor;
 mod mode_selector;
 mod model_selector;
 mod model_selector_popover;
+mod new_thread_dialog;
 mod profile_selector;
 mod terminal_codegen;
 mod terminal_inline_assistant;
@@ -186,6 +187,8 @@ actions!(
     [
         /// Toggles the menu to create new agent threads.
         ToggleNewThreadMenu,
+        /// Opens the New Thread Dialog to configure and create a new agent thread.
+        OpenNewThreadDialog,
         /// Toggles the options menu for agent settings and preferences.
         ToggleOptionsMenu,
         /// Toggles the profile or mode selector for switching between agent profiles.
@@ -974,6 +977,7 @@ mod tests {
             sandbox_permissions: Default::default(),
             show_turn_stats: false,
             show_merge_conflict_indicator: true,
+            always_new_worktree: true,
             sidebar_side: Default::default(),
             thinking_display: Default::default(),
         };

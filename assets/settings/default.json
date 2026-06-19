@@ -1248,6 +1248,13 @@
     //
     // Default: true
     "show_merge_conflict_indicator": true,
+    // Whether new agent threads should default to running in a freshly
+    // created git worktree. When enabled, "agent: new thread" and the New
+    // Thread Dialog create a new worktree for each thread; when disabled,
+    // threads run in the current worktree.
+    //
+    // Default: true
+    "always_new_worktree": true,
   },
   // Whether the screen sharing icon is shown in the os status bar.
   "show_call_status_icon": true,
