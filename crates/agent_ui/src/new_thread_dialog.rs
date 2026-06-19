@@ -18,6 +18,7 @@ use settings::{
     LanguageModelProviderSetting, LanguageModelSelection, SettingsStore, update_settings_file,
 };
 use ui::{ContextMenu, DropdownMenu, PopoverMenu, PopoverMenuHandle, Tooltip, prelude::*};
+use util::ResultExt as _;
 use workspace::{DismissDecision, ModalView};
 
 use crate::Agent;
@@ -83,9 +84,9 @@ pub struct NewThreadConfig {
     /// other worktree modes.
     pub branch: Option<SharedString>,
     pub agent: NewThreadAgent,
-    /// The model used by the native agent. `None`, or ignored, for external
-    /// agents and Terminal.
-    pub model: Option<LanguageModelSelection>,
+    // The model is intentionally not part of this config: per the design, the
+    // dialog's model picker auto-saves into the `default_model` setting, and
+    // thread creation reads it from there. Carrying it here would be dead data.
 }
 
 /// The central modal for configuring and creating a new agent thread.
@@ -186,7 +187,7 @@ impl NewThreadDialog {
         {
             let worktrees = repository.update(cx, |repository, _cx| repository.worktrees());
             cx.spawn(async move |this, cx| {
-                let worktrees = worktrees.await.ok()?.ok()?;
+                let worktrees = worktrees.await.log_err()?.log_err()?;
                 this.update(cx, |this, cx| {
                     this.existing_worktrees = worktrees
                         .into_iter()
@@ -202,7 +203,7 @@ impl NewThreadDialog {
                         .collect();
                     cx.notify();
                 })
-                .ok();
+                .log_err();
                 Some(())
             })
             .detach();
@@ -269,7 +270,7 @@ impl NewThreadDialog {
                     config.worktree_mode = mode;
                 }
                 config.branch = branch;
-                panel.create_thread_from_config(&config, window, cx);
+                panel.create_thread_from_config(&config, None, window, cx);
             });
         }
         self.dismissed_intentionally = true;

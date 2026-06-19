@@ -1763,14 +1763,13 @@ impl AgentPanel {
     /// setting, and the `always_new_worktree` setting. Shared by `agent: new
     /// thread` (⌘n) and the New Thread Dialog (⌘⇧n) so both honor the same
     /// remembered settings.
-    pub fn new_thread_config(&self, cx: &App) -> NewThreadConfig {
+    pub(crate) fn new_thread_config(&self, cx: &App) -> NewThreadConfig {
         let agent = if self.last_created_entry_kind == AgentPanelEntryKind::Terminal {
             NewThreadAgent::Terminal
         } else {
             NewThreadAgent::Agent(self.selected_agent.clone())
         };
-        let settings = AgentSettings::get_global(cx);
-        let worktree_mode = if settings.always_new_worktree {
+        let worktree_mode = if AgentSettings::get_global(cx).always_new_worktree {
             WorktreeMode::New
         } else {
             WorktreeMode::Current
@@ -1779,7 +1778,6 @@ impl AgentPanel {
             worktree_mode,
             branch: None,
             agent,
-            model: settings.default_model.clone(),
         }
     }
 
@@ -1850,26 +1848,23 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.should_create_terminal_for_new_entry(cx) {
-            self.new_terminal(workspace, AgentThreadSource::AgentPanel, window, cx);
-            return;
-        }
         let config = self.new_thread_config(cx);
-        self.create_agent_thread_from_config(&config, window, cx);
+        self.create_thread_from_config(&config, workspace, window, cx);
     }
 
-    /// Creates a thread honoring the full [`NewThreadConfig`] (agent, worktree
-    /// mode, …). This is the entry point shared by the New Thread Dialog's
-    /// "Create Thread" button; `agent: new thread` (⌘n) routes through
-    /// [`Self::new_thread_with_workspace`] which applies the same config.
-    pub fn create_thread_from_config(
+    /// The single entry point that creates a thread from a [`NewThreadConfig`].
+    /// Both `agent: new thread` (⌘n, via [`Self::new_thread_with_workspace`])
+    /// and the New Thread Dialog's "Create Thread" route through here, so the
+    /// agent/terminal and worktree decisions live in one place.
+    pub(crate) fn create_thread_from_config(
         &mut self,
         config: &NewThreadConfig,
+        workspace: Option<&Workspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if matches!(config.agent, NewThreadAgent::Terminal) && self.supports_terminal(cx) {
-            self.new_terminal(None, AgentThreadSource::AgentPanel, window, cx);
+            self.new_terminal(workspace, AgentThreadSource::AgentPanel, window, cx);
             return;
         }
         self.create_agent_thread_from_config(config, window, cx);
@@ -1934,23 +1929,17 @@ impl AgentPanel {
             // branch wins; otherwise base it on the repository's default branch
             // (e.g. `main`), and only fall back to the current HEAD when the
             // default branch can't be determined.
-            let base_branch: Option<String> = match branch {
-                Some(name) => Some(name.to_string()),
-                None => match repository {
-                    Some(repository) => repository
-                        .update(cx, |repository, _| repository.default_branch(false))
-                        .await
-                        .ok()
-                        .and_then(|result| result.ok())
-                        .flatten()
-                        .map(|branch| branch.to_string()),
-                    None => None,
-                },
+            let default_branch: Option<SharedString> = match (&branch, repository) {
+                // Only resolve the default branch when no branch was chosen.
+                (None, Some(repository)) => repository
+                    .update(cx, |repository, _| repository.default_branch(false))
+                    .await
+                    .ok()
+                    .and_then(|result| result.ok())
+                    .flatten(),
+                _ => None,
             };
-            let branch_target = match base_branch {
-                Some(name) => zed_actions::NewWorktreeBranchTarget::ExistingBranch { name },
-                None => zed_actions::NewWorktreeBranchTarget::CurrentBranch,
-            };
+            let branch_target = worktree_branch_target(branch, default_branch);
             let action = zed_actions::CreateWorktree {
                 worktree_name: None,
                 branch_target,
@@ -5227,6 +5216,22 @@ impl Focusable for AgentPanel {
 
 fn agent_panel_dock_position(cx: &App) -> DockPosition {
     AgentSettings::get_global(cx).dock.into()
+}
+
+/// Decides what a new git worktree is based on. The worktree is always created
+/// in detached HEAD state, so the returned target only determines the base ref:
+/// an explicitly chosen branch wins, otherwise the repository's default branch,
+/// and finally the current HEAD when neither is available.
+fn worktree_branch_target(
+    chosen_branch: Option<SharedString>,
+    default_branch: Option<SharedString>,
+) -> zed_actions::NewWorktreeBranchTarget {
+    match chosen_branch.or(default_branch) {
+        Some(name) => zed_actions::NewWorktreeBranchTarget::ExistingBranch {
+            name: name.to_string(),
+        },
+        None => zed_actions::NewWorktreeBranchTarget::CurrentBranch,
+    }
 }
 
 pub enum AgentPanelEvent {
@@ -9798,6 +9803,69 @@ mod tests {
         dialog.read_with(&cx, |dialog, cx| {
             assert!(!dialog.branch_editable(cx));
         });
+    }
+
+    #[test]
+    fn test_worktree_branch_target_prefers_chosen_then_default() {
+        use zed_actions::NewWorktreeBranchTarget;
+
+        // An explicitly chosen branch wins, even when a default is available.
+        assert_eq!(
+            worktree_branch_target(Some("feature".into()), Some("main".into())),
+            NewWorktreeBranchTarget::ExistingBranch {
+                name: "feature".into()
+            }
+        );
+        // With no choice, the repository's default branch is used.
+        assert_eq!(
+            worktree_branch_target(None, Some("main".into())),
+            NewWorktreeBranchTarget::ExistingBranch {
+                name: "main".into()
+            }
+        );
+        // With neither, fall back to the current HEAD.
+        assert_eq!(
+            worktree_branch_target(None, None),
+            NewWorktreeBranchTarget::CurrentBranch
+        );
+    }
+
+    #[gpui::test]
+    async fn test_cmd_n_creates_worktree_with_git_repo(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+        fs.insert_tree("/project", json!({ ".git": {}, "file.txt": "content" }))
+            .await;
+        fs.insert_branches(Path::new("/project/.git"), &["main"]);
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+
+        let multi_workspace =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace
+            .read_with(cx, |mw, _cx| mw.workspace().clone())
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(multi_workspace.into(), cx);
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel, window, cx);
+        });
+        cx.run_until_parked();
+
+        // `agent: new thread` (⌘n) with the default `always_new_worktree = true`
+        // on a git project goes through the new-worktree path, not the dialog.
+        cx.dispatch_action(NewThread);
+        cx.run_until_parked();
+
+        assert!(
+            fs.is_dir(Path::new("/project/.git/worktrees")).await,
+            "cmd-n in new-worktree mode should create a linked git worktree"
+        );
     }
 
     async fn setup_visible_panel(
