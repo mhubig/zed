@@ -1758,11 +1758,8 @@ impl AgentPanel {
         cx.notify();
     }
 
-    /// Resolves the remembered new-thread configuration from the persisted
-    /// stores: the selected agent / last created entry kind, the `default_model`
-    /// setting, and the `always_new_worktree` setting. Shared by `agent: new
-    /// thread` (⌘n) and the New Thread Dialog (⌘⇧n) so both honor the same
-    /// remembered settings.
+    /// Resolves the remembered new-thread settings, shared by `agent: new thread`
+    /// (⌘n) and the New Thread Dialog so both behave the same.
     pub(crate) fn new_thread_config(&self, cx: &App) -> NewThreadConfig {
         let agent = if self.last_created_entry_kind == AgentPanelEntryKind::Terminal {
             NewThreadAgent::Terminal
@@ -1781,9 +1778,7 @@ impl AgentPanel {
         }
     }
 
-    /// Persists the chosen agent (or Terminal) into the same stores the panel
-    /// reads on the next `agent: new thread`, without creating a thread. Used by
-    /// the New Thread Dialog's auto-save.
+    /// Persists the chosen agent without creating a thread (dialog auto-save).
     pub(crate) fn set_remembered_agent(&mut self, agent: NewThreadAgent, cx: &mut Context<Self>) {
         match agent {
             NewThreadAgent::Terminal => {
@@ -1809,8 +1804,6 @@ impl AgentPanel {
         }
     }
 
-    /// The agent choices offered by the New Thread Dialog: the native Zed
-    /// agent, any configured external agents, and (when supported) a Terminal.
     pub(crate) fn available_agent_choices(&self, cx: &App) -> Vec<NewThreadAgent> {
         let mut choices = vec![NewThreadAgent::Agent(Agent::NativeAgent)];
         let store = self.project.read(cx).agent_server_store();
@@ -1823,8 +1816,6 @@ impl AgentPanel {
         choices
     }
 
-    /// Persists the `always_new_worktree` setting. Used by the New Thread
-    /// Dialog's auto-save when the worktree mode changes.
     pub(crate) fn set_always_new_worktree(&mut self, value: bool, cx: &mut Context<Self>) {
         update_settings_file(self.fs.clone(), cx, move |settings, _| {
             settings
@@ -1852,9 +1843,7 @@ impl AgentPanel {
         self.create_thread_from_config(&config, workspace, window, cx);
     }
 
-    /// The single entry point that creates a thread from a [`NewThreadConfig`].
-    /// Both `agent: new thread` (⌘n, via [`Self::new_thread_with_workspace`])
-    /// and the New Thread Dialog's "Create Thread" route through here, so the
+    /// The single entry point both ⌘n and the dialog route through, so the
     /// agent/terminal and worktree decisions live in one place.
     pub(crate) fn create_thread_from_config(
         &mut self,
@@ -1870,10 +1859,6 @@ impl AgentPanel {
         self.create_agent_thread_from_config(config, window, cx);
     }
 
-    /// Creates a non-terminal agent thread, optionally in a freshly created git
-    /// worktree per the config's [`WorktreeMode`]. The chosen agent and model
-    /// are read from the panel's already-persisted state (`selected_agent` and
-    /// the `default_model` setting), so no override is threaded through here.
     fn create_agent_thread_from_config(
         &mut self,
         config: &NewThreadConfig,
@@ -1908,10 +1893,7 @@ impl AgentPanel {
         self.project.read(cx).active_repository(cx)
     }
 
-    /// Opens a new workspace backed by a freshly created git worktree of the
-    /// project's git repositories, then activates a new agent thread inside that
-    /// workspace's agent panel — the same worktree-creation flow the user gets
-    /// from the worktree picker, but ending in a new thread.
+    /// Creates a git worktree, opens its workspace, and starts a thread there.
     fn new_thread_in_new_worktree(
         &mut self,
         branch: Option<SharedString>,
@@ -1921,16 +1903,9 @@ impl AgentPanel {
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
-        // For resolving the default branch when the user didn't choose one.
         let repository = self.active_repository(cx);
         cx.spawn_in(window, async move |_this, cx| {
-            // The new worktree is always created in detached HEAD state; the
-            // only question is which ref it is based on. An explicitly chosen
-            // branch wins; otherwise base it on the repository's default branch
-            // (e.g. `main`), and only fall back to the current HEAD when the
-            // default branch can't be determined.
             let default_branch: Option<SharedString> = match (&branch, repository) {
-                // Only resolve the default branch when no branch was chosen.
                 (None, Some(repository)) => repository
                     .update(cx, |repository, _| repository.default_branch(false))
                     .await
@@ -1962,8 +1937,7 @@ impl AgentPanel {
         .detach_and_log_err(cx);
     }
 
-    /// Switches to an existing git worktree's workspace and activates a new
-    /// agent thread inside its agent panel.
+    /// Switches to an existing git worktree's workspace and starts a thread there.
     fn new_thread_in_existing_worktree(
         &mut self,
         path: PathBuf,
@@ -5218,10 +5192,8 @@ fn agent_panel_dock_position(cx: &App) -> DockPosition {
     AgentSettings::get_global(cx).dock.into()
 }
 
-/// Decides what a new git worktree is based on. The worktree is always created
-/// in detached HEAD state, so the returned target only determines the base ref:
-/// an explicitly chosen branch wins, otherwise the repository's default branch,
-/// and finally the current HEAD when neither is available.
+/// The base ref a new (always detached) worktree is created on: an explicitly
+/// chosen branch, else the repository's default branch, else the current HEAD.
 fn worktree_branch_target(
     chosen_branch: Option<SharedString>,
     default_branch: Option<SharedString>,

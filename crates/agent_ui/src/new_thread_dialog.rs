@@ -1,9 +1,5 @@
-//! The New Thread Dialog: a central modal for configuring and creating a new
-//! agent thread (worktree, branch, agent, and — for the native agent — model).
-//!
-//! `agent: new thread` (⌘n) creates a thread directly from the remembered
-//! settings; this dialog (⌘⇧n) exposes and edits those same settings before
-//! creating, so both honor the same configuration.
+//! A modal for configuring and creating a new agent thread. It edits the same
+//! remembered settings that `agent: new thread` (⌘n) applies directly.
 
 use std::path::PathBuf;
 
@@ -25,23 +21,13 @@ use crate::Agent;
 use crate::agent_panel::AgentPanel;
 use crate::language_model_selector::{LanguageModelSelector, language_model_selector};
 
-/// Where a new thread's git worktree comes from.
-///
-/// A git worktree is always checked out to exactly one branch, so the branch
-/// choice is only meaningful for [`WorktreeMode::New`]; for the other modes the
-/// branch is whatever is already checked out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorktreeMode {
-    /// Run the thread in the current worktree (no new worktree created).
     Current,
-    /// Create a fresh git worktree for the thread.
     New,
-    /// Switch to an existing git worktree at the given path.
     Existing(PathBuf),
 }
 
-/// What executes the thread. Broader than [`Agent`] because a Terminal is a
-/// valid choice in the New Thread Dialog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NewThreadAgent {
     Agent(Agent),
@@ -49,8 +35,6 @@ pub enum NewThreadAgent {
 }
 
 impl NewThreadAgent {
-    /// Whether the chosen agent is the native Zed agent, for which a model can
-    /// be selected.
     pub fn is_native(&self) -> bool {
         matches!(self, NewThreadAgent::Agent(agent) if agent.is_native())
     }
@@ -73,25 +57,16 @@ impl WorktreeMode {
     }
 }
 
-/// The resolved configuration for creating a new agent thread. Shared by the
-/// `agent: new thread` action (⌘n, applied directly) and the New Thread Dialog
-/// (⌘⇧n, reviewed before applying).
 #[derive(Clone, Debug)]
 pub struct NewThreadConfig {
     pub worktree_mode: WorktreeMode,
-    /// The branch a [`WorktreeMode::New`] worktree is created on. `None` means a
-    /// detached HEAD based on the default branch (e.g. `main`). Ignored for the
-    /// other worktree modes.
+    /// `None` means a detached HEAD on the default branch. Only used for [`WorktreeMode::New`].
     pub branch: Option<SharedString>,
     pub agent: NewThreadAgent,
-    // The model is intentionally not part of this config: per the design, the
-    // dialog's model picker auto-saves into the `default_model` setting, and
-    // thread creation reads it from there. Carrying it here would be dead data.
+    // The model is deliberately omitted: the dialog's model picker auto-saves it
+    // into the `default_model` setting, which thread creation reads from.
 }
 
-/// Builds the persisted [`LanguageModelSelection`] for a chosen model — the
-/// transformation the dialog's model picker applies when it auto-saves the
-/// `default_model` setting on selection.
 pub(crate) fn model_selection_from_language_model(
     model: &dyn LanguageModel,
 ) -> LanguageModelSelection {
@@ -106,32 +81,16 @@ pub(crate) fn model_selection_from_language_model(
     }
 }
 
-/// The central modal for configuring and creating a new agent thread.
-///
-/// Stays open until the user confirms (Create Thread / ⏎) or cancels
-/// (Cancel / ␛); clicking outside does not dismiss it. Field changes are saved
-/// immediately into the existing persisted stores, so `agent: new thread` (⌘n)
-/// and "Create Thread" produce the same result.
 pub struct NewThreadDialog {
     panel: WeakEntity<AgentPanel>,
     focus_handle: FocusHandle,
-    /// Registry-backed model picker that writes the `default_model` setting on
-    /// selection. Shown only when the chosen agent is the native Zed agent.
     model_selector: Entity<LanguageModelSelector>,
     model_menu_handle: PopoverMenuHandle<LanguageModelSelector>,
-    /// The branch chosen for a new worktree (transient, not persisted). `None`
-    /// means a detached HEAD based on the current/default branch. Only relevant
-    /// when the worktree mode is [`WorktreeMode::New`].
     branch: Option<SharedString>,
-    /// A transient worktree-mode override for this dialog session. Used for
-    /// [`WorktreeMode::Existing`], which is not persisted (unlike the New/Current
-    /// default, which is stored in the `always_new_worktree` setting).
+    /// Transient `Existing` override; New/Current live in the `always_new_worktree` setting instead.
     worktree_override: Option<WorktreeMode>,
-    /// Existing git worktrees offered in the worktree dropdown, fetched
-    /// asynchronously when the dialog opens.
     existing_worktrees: Vec<(PathBuf, SharedString)>,
-    /// Set when the user confirms or cancels, so [`ModalView::on_before_dismiss`]
-    /// allows the dismissal. Otherwise dismissal (e.g. clicking outside) is blocked.
+    /// Gates [`ModalView::on_before_dismiss`] so only Create/Cancel close the dialog.
     dismissed_intentionally: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -143,9 +102,7 @@ impl NewThreadDialog {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
-        // Re-render when the persisted settings (model, worktree default) or the
-        // panel (selected agent) change, so the field labels stay current with
-        // the auto-saved values.
+        // Keep the field labels in sync with the auto-saved settings / selected agent.
         let mut subscriptions = vec![cx.observe_global::<SettingsStore>(|_, cx| cx.notify())];
         if let Some(panel) = panel.upgrade() {
             subscriptions.push(cx.observe(&panel, |_, _, cx| cx.notify()));
@@ -185,8 +142,6 @@ impl NewThreadDialog {
             }
         });
 
-        // Fetch the existing git worktrees so they can be offered in the
-        // worktree dropdown.
         if let Some(panel) = panel.upgrade()
             && let Some(repository) = panel.read(cx).active_repository(cx)
         {
@@ -227,16 +182,12 @@ impl NewThreadDialog {
         }
     }
 
-    /// Sets the branch for a newly created worktree (transient). `None` means a
-    /// detached HEAD based on the current/default branch.
     pub(crate) fn set_branch(&mut self, branch: Option<SharedString>, cx: &mut Context<Self>) {
         self.branch = branch;
         cx.notify();
     }
 
-    /// Applies a worktree-mode choice. `New`/`Current` are persisted into the
-    /// `always_new_worktree` setting (and clear any transient override);
-    /// `Existing` is a transient override for this dialog session only.
+    /// `New`/`Current` persist into the `always_new_worktree` setting; `Existing` is transient.
     pub(crate) fn set_worktree_mode(&mut self, mode: WorktreeMode, cx: &mut Context<Self>) {
         match &mode {
             WorktreeMode::New | WorktreeMode::Current => {
@@ -253,8 +204,6 @@ impl NewThreadDialog {
         cx.notify();
     }
 
-    /// The worktree mode in effect: a transient override if set, otherwise the
-    /// persisted New/Current default from the panel's config.
     fn effective_worktree_mode(&self, cx: &App) -> WorktreeMode {
         self.worktree_override.clone().unwrap_or_else(|| {
             self.config(cx)
@@ -263,8 +212,6 @@ impl NewThreadDialog {
         })
     }
 
-    /// Creates a thread from the panel's currently remembered configuration and
-    /// closes the dialog.
     pub(crate) fn create_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let branch = self.branch.clone();
         let worktree_override = self.worktree_override.clone();
@@ -287,27 +234,22 @@ impl NewThreadDialog {
         cx.emit(DismissEvent);
     }
 
-    /// The remembered configuration, read live from the panel.
     fn config(&self, cx: &App) -> Option<NewThreadConfig> {
         self.panel
             .upgrade()
             .map(|panel| panel.read(cx).new_thread_config(cx))
     }
 
-    /// Worktree and branch only apply when the project has a git repository.
     pub(crate) fn worktree_field_visible(&self, cx: &App) -> bool {
         self.panel
             .upgrade()
             .is_some_and(|panel| panel.read(cx).project_has_git_repo(cx))
     }
 
-    /// The model can only be chosen for the native Zed agent.
     pub(crate) fn model_field_visible(&self, cx: &App) -> bool {
         self.config(cx).is_some_and(|config| config.agent.is_native())
     }
 
-    /// The branch is only editable when creating a new worktree; otherwise it
-    /// reflects the worktree's already-checked-out branch read-only.
     pub(crate) fn branch_editable(&self, cx: &App) -> bool {
         self.worktree_field_visible(cx)
             && matches!(self.effective_worktree_mode(cx), WorktreeMode::New)
