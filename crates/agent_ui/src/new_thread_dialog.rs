@@ -1,9 +1,9 @@
 //! The New Thread Dialog: a central modal for configuring and creating a new
 //! agent thread (worktree, branch, agent, and — for the native agent — model).
 //!
-//! See `CONTEXT.md` and `docs/adr/0001-new-thread-dialog-and-cmd-n-behavior.md`
-//! for the domain language and the rationale behind the changed `agent: new
-//! thread` (⌘n) behavior.
+//! `agent: new thread` (⌘n) creates a thread directly from the remembered
+//! settings; this dialog (⌘⇧n) exposes and edits those same settings before
+//! creating, so both honor the same configuration.
 
 use std::path::PathBuf;
 
@@ -12,7 +12,7 @@ use std::sync::Arc;
 use fs::Fs;
 use git_ui::branch_picker::{SelectBranchCallback, select_popover};
 use gpui::{DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Subscription, WeakEntity};
-use language_model::LanguageModelRegistry;
+use language_model::{LanguageModel, LanguageModelRegistry};
 use picker::popover_menu::PickerPopoverMenu;
 use settings::{
     LanguageModelProviderSetting, LanguageModelSelection, SettingsStore, update_settings_file,
@@ -89,6 +89,23 @@ pub struct NewThreadConfig {
     // thread creation reads it from there. Carrying it here would be dead data.
 }
 
+/// Builds the persisted [`LanguageModelSelection`] for a chosen model — the
+/// transformation the dialog's model picker applies when it auto-saves the
+/// `default_model` setting on selection.
+pub(crate) fn model_selection_from_language_model(
+    model: &dyn LanguageModel,
+) -> LanguageModelSelection {
+    LanguageModelSelection {
+        provider: LanguageModelProviderSetting(model.provider_id().0.to_string()),
+        model: model.id().0.to_string(),
+        enable_thinking: model.supports_thinking(),
+        effort: model
+            .default_effort_level()
+            .map(|effort| effort.value.to_string()),
+        speed: None,
+    }
+}
+
 /// The central modal for configuring and creating a new agent thread.
 ///
 /// Stays open until the user confirms (Create Thread / ⏎) or cancels
@@ -143,21 +160,9 @@ impl NewThreadDialog {
                     {
                         let fs = fs.clone();
                         move |model, cx| {
-                            let provider = model.provider_id().0.to_string();
-                            let model_id = model.id().0.to_string();
-                            let enable_thinking = model.supports_thinking();
-                            let effort =
-                                model.default_effort_level().map(|effort| effort.value.to_string());
+                            let selection = model_selection_from_language_model(model.as_ref());
                             update_settings_file(fs.clone(), cx, move |settings, _cx| {
-                                settings.agent.get_or_insert_default().set_model(
-                                    LanguageModelSelection {
-                                        provider: LanguageModelProviderSetting(provider),
-                                        model: model_id,
-                                        enable_thinking,
-                                        effort,
-                                        speed: None,
-                                    },
-                                );
+                                settings.agent.get_or_insert_default().set_model(selection);
                             });
                         }
                     },

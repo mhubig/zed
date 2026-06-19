@@ -9868,6 +9868,99 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    fn test_model_selection_maps_language_model_fields(cx: &mut TestAppContext) {
+        use language_model::LanguageModelProvider as _;
+
+        let model = cx.update(|cx| {
+            let provider = language_model::LanguageModelRegistry::test(cx);
+            provider.provided_models(cx)[0].clone()
+        });
+
+        // The dialog's model picker writes default_model via this transformation
+        // on selection; verify it maps the model's identity faithfully.
+        let selection = crate::new_thread_dialog::model_selection_from_language_model(model.as_ref());
+        assert_eq!(selection.provider.0, model.provider_id().0.to_string());
+        assert_eq!(selection.model, model.id().0.to_string());
+        assert_eq!(selection.enable_thinking, model.supports_thinking());
+    }
+
+    #[gpui::test]
+    async fn test_new_thread_dialog_existing_worktree_does_not_create_new(cx: &mut TestAppContext) {
+        use futures::StreamExt as _;
+
+        init_test(cx);
+        cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+        fs.insert_tree("/project", json!({ ".git": {}, "file.txt": "content" }))
+            .await;
+        fs.insert_branches(Path::new("/project/.git"), &["main", "feature"]);
+        fs.add_linked_worktree_for_repo(
+            Path::new("/project/.git"),
+            false,
+            git::repository::Worktree {
+                path: PathBuf::from("/project-feature"),
+                ref_name: Some("refs/heads/feature".into()),
+                sha: "abc123".into(),
+                is_main: false,
+                is_bare: false,
+            },
+        )
+        .await;
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+
+        let multi_workspace =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace
+            .read_with(cx, |mw, _cx| mw.workspace().clone())
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(multi_workspace.into(), cx);
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel, window, cx);
+        });
+        cx.run_until_parked();
+
+        let worktree_count = async || {
+            let entries = fs
+                .read_dir(Path::new("/project/.git/worktrees"))
+                .await
+                .unwrap();
+            entries.count().await
+        };
+        let before = worktree_count().await;
+        assert_eq!(before, 1, "the seeded linked worktree should exist");
+
+        // Select the existing worktree and create the thread.
+        cx.dispatch_action(OpenNewThreadDialog);
+        cx.run_until_parked();
+        let dialog = workspace
+            .read_with(&cx, |workspace, cx| {
+                workspace.active_modal::<NewThreadDialog>(cx)
+            })
+            .unwrap();
+        dialog.update_in(&mut cx, |dialog, _window, cx| {
+            dialog.set_worktree_mode(
+                crate::new_thread_dialog::WorktreeMode::Existing("/project-feature".into()),
+                cx,
+            );
+        });
+        dialog.update_in(&mut cx, |dialog, window, cx| dialog.create_thread(window, cx));
+        cx.run_until_parked();
+
+        // Selecting an existing worktree switches to it; it must NOT create a new one.
+        let after = worktree_count().await;
+        assert_eq!(
+            after, before,
+            "selecting an existing worktree must not create a new git worktree"
+        );
+    }
+
     async fn setup_visible_panel(
         cx: &mut TestAppContext,
     ) -> (Entity<AgentPanel>, VisualTestContext) {
