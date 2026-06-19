@@ -331,6 +331,13 @@ pub struct AgentSettingsContent {
     ///
     /// Default: true
     pub show_merge_conflict_indicator: Option<bool>,
+    /// Whether new agent threads should default to running in a freshly created
+    /// git worktree. When enabled, `agent: new thread` (and the New Thread Dialog)
+    /// create a new worktree for each thread; when disabled, threads run in the
+    /// current worktree.
+    ///
+    /// Default: true
+    pub always_new_worktree: Option<bool>,
     /// Per-tool permission rules for granular control over which tool actions
     /// require confirmation.
     ///
@@ -364,6 +371,10 @@ impl AgentSettingsContent {
 
     pub fn set_model(&mut self, language_model: LanguageModelSelection) {
         self.default_model = Some(language_model)
+    }
+
+    pub fn set_always_new_worktree(&mut self, always_new_worktree: bool) {
+        self.always_new_worktree = Some(always_new_worktree)
     }
 
     pub fn set_inline_assistant_model(&mut self, provider: String, model: String) {

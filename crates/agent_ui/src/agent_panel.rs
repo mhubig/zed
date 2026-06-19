@@ -57,7 +57,8 @@ use crate::{
 };
 use crate::{
     Agent, AgentInitialContent, AgentThreadSource, ExternalSourcePrompt, NewExternalAgentThread,
-    NewNativeAgentThreadFromSummary,
+    NewNativeAgentThreadFromSummary, OpenNewThreadDialog,
+    new_thread_dialog::{NewThreadAgent, NewThreadConfig, NewThreadDialog, WorktreeMode},
 };
 use agent_settings::AgentSettings;
 use ai_onboarding::AgentPanelOnboarding;
@@ -392,6 +393,16 @@ pub fn init(cx: &mut App) {
                             )
                         });
                         workspace.focus_panel::<AgentPanel>(window, cx);
+                    }
+                })
+                .register_action(|workspace, _: &OpenNewThreadDialog, window, cx| {
+                    if let Some(panel) = workspace.panel::<AgentPanel>(cx)
+                        && panel.read(cx).has_open_project(cx)
+                    {
+                        let panel = panel.downgrade();
+                        workspace.toggle_modal(window, cx, |window, cx| {
+                            NewThreadDialog::new(panel, window, cx)
+                        });
                     }
                 })
                 .register_action(
@@ -1747,6 +1758,84 @@ impl AgentPanel {
         cx.notify();
     }
 
+    /// Resolves the remembered new-thread configuration from the persisted
+    /// stores: the selected agent / last created entry kind, the `default_model`
+    /// setting, and the `always_new_worktree` setting. Shared by `agent: new
+    /// thread` (⌘n) and the New Thread Dialog (⌘⇧n) so both honor the same
+    /// remembered settings.
+    pub fn new_thread_config(&self, cx: &App) -> NewThreadConfig {
+        let agent = if self.last_created_entry_kind == AgentPanelEntryKind::Terminal {
+            NewThreadAgent::Terminal
+        } else {
+            NewThreadAgent::Agent(self.selected_agent.clone())
+        };
+        let settings = AgentSettings::get_global(cx);
+        let worktree_mode = if settings.always_new_worktree {
+            WorktreeMode::New
+        } else {
+            WorktreeMode::Current
+        };
+        NewThreadConfig {
+            worktree_mode,
+            branch: None,
+            agent,
+            model: settings.default_model.clone(),
+        }
+    }
+
+    /// Persists the chosen agent (or Terminal) into the same stores the panel
+    /// reads on the next `agent: new thread`, without creating a thread. Used by
+    /// the New Thread Dialog's auto-save.
+    pub(crate) fn set_remembered_agent(&mut self, agent: NewThreadAgent, cx: &mut Context<Self>) {
+        match agent {
+            NewThreadAgent::Terminal => {
+                self.set_last_created_entry_kind_from_user_action(
+                    AgentPanelEntryKind::Terminal,
+                    cx,
+                );
+            }
+            NewThreadAgent::Agent(agent) => {
+                self.set_last_created_entry_kind_from_user_action(AgentPanelEntryKind::Thread, cx);
+                if self.selected_agent != agent {
+                    self.selected_agent = agent.clone();
+                    self.serialize(cx);
+                    cx.background_spawn({
+                        let kvp = KeyValueStore::global(cx);
+                        async move {
+                            write_global_last_used_agent(kvp, agent).await;
+                        }
+                    })
+                    .detach();
+                }
+            }
+        }
+    }
+
+    /// The agent choices offered by the New Thread Dialog: the native Zed
+    /// agent, any configured external agents, and (when supported) a Terminal.
+    pub(crate) fn available_agent_choices(&self, cx: &App) -> Vec<NewThreadAgent> {
+        let mut choices = vec![NewThreadAgent::Agent(Agent::NativeAgent)];
+        let store = self.project.read(cx).agent_server_store();
+        for id in store.read(cx).external_agents() {
+            choices.push(NewThreadAgent::Agent(Agent::Custom { id: id.clone() }));
+        }
+        if self.supports_terminal(cx) {
+            choices.push(NewThreadAgent::Terminal);
+        }
+        choices
+    }
+
+    /// Persists the `always_new_worktree` setting. Used by the New Thread
+    /// Dialog's auto-save when the worktree mode changes.
+    pub(crate) fn set_always_new_worktree(&mut self, value: bool, cx: &mut Context<Self>) {
+        update_settings_file(self.fs.clone(), cx, move |settings, _| {
+            settings
+                .agent
+                .get_or_insert_default()
+                .set_always_new_worktree(value);
+        });
+    }
+
     pub fn new_thread(&mut self, _action: &NewThread, window: &mut Window, cx: &mut Context<Self>) {
         if !self.has_open_project(cx) {
             return;
@@ -1763,9 +1852,142 @@ impl AgentPanel {
     ) {
         if self.should_create_terminal_for_new_entry(cx) {
             self.new_terminal(workspace, AgentThreadSource::AgentPanel, window, cx);
-        } else {
-            self.activate_new_thread(true, AgentThreadSource::AgentPanel, window, cx);
+            return;
         }
+        let config = self.new_thread_config(cx);
+        self.create_agent_thread_from_config(&config, window, cx);
+    }
+
+    /// Creates a thread honoring the full [`NewThreadConfig`] (agent, worktree
+    /// mode, …). This is the entry point shared by the New Thread Dialog's
+    /// "Create Thread" button; `agent: new thread` (⌘n) routes through
+    /// [`Self::new_thread_with_workspace`] which applies the same config.
+    pub fn create_thread_from_config(
+        &mut self,
+        config: &NewThreadConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(config.agent, NewThreadAgent::Terminal) && self.supports_terminal(cx) {
+            self.new_terminal(None, AgentThreadSource::AgentPanel, window, cx);
+            return;
+        }
+        self.create_agent_thread_from_config(config, window, cx);
+    }
+
+    /// Creates a non-terminal agent thread, optionally in a freshly created git
+    /// worktree per the config's [`WorktreeMode`]. The chosen agent and model
+    /// are read from the panel's already-persisted state (`selected_agent` and
+    /// the `default_model` setting), so no override is threaded through here.
+    fn create_agent_thread_from_config(
+        &mut self,
+        config: &NewThreadConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match &config.worktree_mode {
+            WorktreeMode::New if self.project_has_git_repo(cx) => {
+                self.new_thread_in_new_worktree(config.branch.clone(), window, cx);
+            }
+            WorktreeMode::Existing(path) if self.project_has_git_repo(cx) => {
+                self.new_thread_in_existing_worktree(path.clone(), window, cx);
+            }
+            _ => {
+                self.activate_new_thread(true, AgentThreadSource::AgentPanel, window, cx);
+            }
+        }
+    }
+
+    pub(crate) fn project_has_git_repo(&self, cx: &App) -> bool {
+        !self.project.read(cx).repositories(cx).is_empty()
+    }
+
+    pub(crate) fn workspace_handle(&self) -> WeakEntity<Workspace> {
+        self.workspace.clone()
+    }
+
+    pub(crate) fn active_repository(
+        &self,
+        cx: &App,
+    ) -> Option<Entity<project::git_store::Repository>> {
+        self.project.read(cx).active_repository(cx)
+    }
+
+    /// Opens a new workspace backed by a freshly created git worktree of the
+    /// project's git repositories, then activates a new agent thread inside that
+    /// workspace's agent panel — the same worktree-creation flow the user gets
+    /// from the worktree picker, but ending in a new thread.
+    fn new_thread_in_new_worktree(
+        &mut self,
+        branch: Option<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        // When a branch is chosen, base the worktree on it; otherwise the
+        // worktree is created in detached HEAD state off the current branch.
+        // TODO: support "detached HEAD on the default branch" precisely once
+        // `NewWorktreeBranchTarget` can express it.
+        let branch_target = match branch {
+            Some(name) => zed_actions::NewWorktreeBranchTarget::ExistingBranch {
+                name: name.to_string(),
+            },
+            None => zed_actions::NewWorktreeBranchTarget::CurrentBranch,
+        };
+        let action = zed_actions::CreateWorktree {
+            worktree_name: None,
+            branch_target,
+        };
+        let creation = workspace.update(cx, |workspace, cx| {
+            git_ui::worktree_service::create_worktree_workspace(workspace, &action, window, None, cx)
+        });
+        cx.spawn_in(window, async move |_this, cx| {
+            let created = creation.await.context("failed to create worktree workspace")?;
+            created.workspace.update_in(cx, |workspace, window, cx| {
+                if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                    panel.update(cx, |panel, cx| {
+                        panel.activate_new_thread(true, AgentThreadSource::AgentPanel, window, cx);
+                    });
+                }
+            })?;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// Switches to an existing git worktree's workspace and activates a new
+    /// agent thread inside its agent panel.
+    fn new_thread_in_existing_worktree(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let display_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let action = zed_actions::SwitchWorktree { path, display_name };
+        let switch = workspace.update(cx, |workspace, cx| {
+            git_ui::worktree_service::switch_worktree_workspace(workspace, &action, window, None, cx)
+        });
+        cx.spawn_in(window, async move |_this, cx| {
+            let new_workspace = switch.await.context("failed to switch worktree workspace")?;
+            new_workspace.update_in(cx, |workspace, window, cx| {
+                if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                    panel.update(cx, |panel, cx| {
+                        panel.activate_new_thread(true, AgentThreadSource::AgentPanel, window, cx);
+                    });
+                }
+            })?;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
     }
 
     pub fn activate_new_thread(
@@ -2825,7 +3047,7 @@ impl AgentPanel {
             .and_then(|workspace| terminal_view::default_working_directory(workspace.read(cx), cx))
     }
 
-    fn has_open_project(&self, cx: &App) -> bool {
+    pub(crate) fn has_open_project(&self, cx: &App) -> bool {
         self.project.read(cx).visible_worktrees(cx).next().is_some()
     }
 
@@ -9118,6 +9340,396 @@ mod tests {
         });
 
         (panel, cx)
+    }
+
+    #[gpui::test]
+    async fn test_new_thread_config_reflects_persisted_state(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_panel(cx).await;
+
+        // `always_new_worktree` defaults to true, so a new thread defaults to a
+        // freshly created worktree; the agent defaults to a (native) agent.
+        panel.read_with(&cx, |panel, cx| {
+            let config = panel.new_thread_config(cx);
+            assert_eq!(config.worktree_mode, WorktreeMode::New);
+            assert!(matches!(config.agent, NewThreadAgent::Agent(_)));
+        });
+
+        // Turning off `always_new_worktree` defaults new threads to the current worktree.
+        cx.update(|_window, cx| {
+            AgentSettings::override_global(
+                AgentSettings {
+                    always_new_worktree: false,
+                    ..AgentSettings::get_global(cx).clone()
+                },
+                cx,
+            );
+        });
+        panel.read_with(&cx, |panel, cx| {
+            assert_eq!(
+                panel.new_thread_config(cx).worktree_mode,
+                WorktreeMode::Current
+            );
+        });
+
+        // When the last created entry was a terminal, the config remembers Terminal.
+        panel.update(&mut cx, |panel, _cx| {
+            panel.last_created_entry_kind = AgentPanelEntryKind::Terminal;
+        });
+        panel.read_with(&cx, |panel, cx| {
+            assert_eq!(panel.new_thread_config(cx).agent, NewThreadAgent::Terminal);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_new_thread_without_git_repo_uses_current_worktree(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_panel(cx).await;
+
+        // The test project has no git repository, so even with the default
+        // `always_new_worktree = true` the thread is created in the current
+        // worktree on this panel rather than in a freshly opened worktree
+        // workspace.
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.new_thread(&NewThread, window, cx);
+        });
+        cx.run_until_parked();
+
+        panel.read_with(&cx, |panel, _cx| {
+            assert!(matches!(
+                panel.visible_surface(),
+                VisibleSurface::AgentThread(_)
+            ));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_open_new_thread_dialog_action_shows_modal(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+        fs.insert_tree("/project", json!({ "file.txt": "" })).await;
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+
+        let multi_workspace =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace
+            .read_with(cx, |mw, _cx| mw.workspace().clone())
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(multi_workspace.into(), cx);
+
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel, window, cx);
+        });
+        cx.run_until_parked();
+
+        // The dialog is not open until the action is dispatched.
+        workspace.read_with(&cx, |workspace, cx| {
+            assert!(workspace.active_modal::<NewThreadDialog>(cx).is_none());
+        });
+
+        cx.dispatch_action(OpenNewThreadDialog);
+        cx.run_until_parked();
+
+        workspace.read_with(&cx, |workspace, cx| {
+            assert!(
+                workspace.active_modal::<NewThreadDialog>(cx).is_some(),
+                "OpenNewThreadDialog should open the New Thread Dialog modal"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_new_thread_dialog_create_cancel_and_click_outside(cx: &mut TestAppContext) {
+        use workspace::{DismissDecision, ModalView};
+
+        init_test(cx);
+        cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+        fs.insert_tree("/project", json!({ "file.txt": "" })).await;
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+
+        let multi_workspace =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace
+            .read_with(cx, |mw, _cx| mw.workspace().clone())
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(multi_workspace.into(), cx);
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel, window, cx);
+        });
+        cx.run_until_parked();
+
+        let open_dialog = |cx: &mut VisualTestContext| {
+            cx.dispatch_action(OpenNewThreadDialog);
+            cx.run_until_parked();
+            workspace
+                .read_with(cx, |workspace, cx| workspace.active_modal::<NewThreadDialog>(cx))
+                .expect("dialog should be open")
+        };
+
+        // Clicking outside (a dismiss attempt before Create/Cancel) is blocked.
+        let dialog = open_dialog(&mut cx);
+        dialog.update_in(&mut cx, |dialog, window, cx| {
+            assert!(matches!(
+                dialog.on_before_dismiss(window, cx),
+                DismissDecision::Dismiss(false)
+            ));
+        });
+        workspace.read_with(&cx, |workspace, cx| {
+            assert!(
+                workspace.active_modal::<NewThreadDialog>(cx).is_some(),
+                "dialog should stay open after a blocked dismiss"
+            );
+        });
+
+        // Cancel closes the dialog.
+        dialog.update_in(&mut cx, |dialog, window, cx| dialog.cancel(window, cx));
+        cx.run_until_parked();
+        workspace.read_with(&cx, |workspace, cx| {
+            assert!(workspace.active_modal::<NewThreadDialog>(cx).is_none());
+        });
+
+        // Create Thread closes the dialog and creates an agent thread (the test
+        // project has no git repo, so it lands in the current worktree on the panel).
+        let dialog = open_dialog(&mut cx);
+        dialog.update_in(&mut cx, |dialog, window, cx| dialog.create_thread(window, cx));
+        cx.run_until_parked();
+        workspace.read_with(&cx, |workspace, cx| {
+            assert!(workspace.active_modal::<NewThreadDialog>(cx).is_none());
+            let panel = workspace.panel::<AgentPanel>(cx).unwrap();
+            assert!(matches!(
+                panel.read(cx).visible_surface(),
+                VisibleSurface::AgentThread(_)
+            ));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_new_thread_dialog_field_visibility(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+        fs.insert_tree("/project", json!({ "file.txt": "" })).await;
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+
+        let multi_workspace =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace
+            .read_with(cx, |mw, _cx| mw.workspace().clone())
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(multi_workspace.into(), cx);
+        let panel = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+        cx.run_until_parked();
+
+        cx.dispatch_action(OpenNewThreadDialog);
+        cx.run_until_parked();
+        let dialog = workspace
+            .read_with(&cx, |workspace, cx| {
+                workspace.active_modal::<NewThreadDialog>(cx)
+            })
+            .unwrap();
+
+        dialog.read_with(&cx, |dialog, cx| {
+            // The test project has no git repository.
+            assert!(!dialog.worktree_field_visible(cx));
+            assert!(!dialog.branch_editable(cx));
+            // The default agent is the native Zed agent, so the model field shows.
+            assert!(dialog.model_field_visible(cx));
+        });
+
+        // Remembering a Terminal as the agent hides the model field.
+        panel.update(&mut cx, |panel, _cx| {
+            panel.last_created_entry_kind = AgentPanelEntryKind::Terminal;
+        });
+        dialog.read_with(&cx, |dialog, cx| {
+            assert!(!dialog.model_field_visible(cx));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_new_thread_dialog_autosave_persists_choices(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_panel(cx).await;
+
+        // Choosing Terminal as the agent is remembered, so the next config
+        // resolves to Terminal.
+        panel.update(&mut cx, |panel, cx| {
+            panel.set_remembered_agent(NewThreadAgent::Terminal, cx);
+        });
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, cx| {
+            assert_eq!(panel.new_thread_config(cx).agent, NewThreadAgent::Terminal);
+        });
+
+        // Choosing the native agent again is remembered too.
+        panel.update(&mut cx, |panel, cx| {
+            panel.set_remembered_agent(NewThreadAgent::Agent(Agent::NativeAgent), cx);
+        });
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, cx| {
+            assert_eq!(
+                panel.new_thread_config(cx).agent,
+                NewThreadAgent::Agent(Agent::NativeAgent)
+            );
+        });
+
+        // Turning off the new-worktree default is persisted into the setting.
+        panel.update(&mut cx, |panel, cx| {
+            panel.set_always_new_worktree(false, cx);
+        });
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, cx| {
+            assert_eq!(
+                panel.new_thread_config(cx).worktree_mode,
+                WorktreeMode::Current
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_new_thread_dialog_creates_worktree_on_selected_branch(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+        fs.insert_tree(
+            "/project",
+            json!({ ".git": {}, "file.txt": "content" }),
+        )
+        .await;
+        fs.insert_branches(Path::new("/project/.git"), &["main", "feature-1"]);
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+
+        let multi_workspace =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace
+            .read_with(cx, |mw, _cx| mw.workspace().clone())
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(multi_workspace.into(), cx);
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel, window, cx);
+        });
+        cx.run_until_parked();
+
+        // No linked git worktree exists yet.
+        assert!(
+            !fs.is_dir(Path::new("/project/.git/worktrees")).await,
+            "no linked worktree should exist before creating a thread"
+        );
+
+        // Open the dialog, choose branch "feature-1", and create the thread with
+        // the default new-worktree mode.
+        cx.dispatch_action(OpenNewThreadDialog);
+        cx.run_until_parked();
+        let dialog = workspace
+            .read_with(&cx, |workspace, cx| {
+                workspace.active_modal::<NewThreadDialog>(cx)
+            })
+            .unwrap();
+        dialog.update_in(&mut cx, |dialog, _window, cx| {
+            dialog.set_branch(Some("feature-1".into()), cx);
+        });
+        dialog.update_in(&mut cx, |dialog, window, cx| dialog.create_thread(window, cx));
+        cx.run_until_parked();
+
+        // A linked git worktree was created for the new thread.
+        assert!(
+            fs.is_dir(Path::new("/project/.git/worktrees")).await,
+            "creating a thread in new-worktree mode should add a linked git worktree"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_new_thread_dialog_lists_and_selects_existing_worktree(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+        fs.insert_tree("/project", json!({ ".git": {}, "file.txt": "content" }))
+            .await;
+        fs.insert_branches(Path::new("/project/.git"), &["main", "feature"]);
+        fs.add_linked_worktree_for_repo(
+            Path::new("/project/.git"),
+            false,
+            git::repository::Worktree {
+                path: PathBuf::from("/project-feature"),
+                ref_name: Some("refs/heads/feature".into()),
+                sha: "abc123".into(),
+                is_main: false,
+                is_bare: false,
+            },
+        )
+        .await;
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+
+        let multi_workspace =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace
+            .read_with(cx, |mw, _cx| mw.workspace().clone())
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(multi_workspace.into(), cx);
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel, window, cx);
+        });
+        cx.run_until_parked();
+
+        cx.dispatch_action(OpenNewThreadDialog);
+        cx.run_until_parked();
+        let dialog = workspace
+            .read_with(&cx, |workspace, cx| {
+                workspace.active_modal::<NewThreadDialog>(cx)
+            })
+            .unwrap();
+
+        // The linked worktree is offered in the dialog.
+        dialog.read_with(&cx, |dialog, _cx| {
+            let paths = dialog.existing_worktree_paths();
+            assert!(
+                paths.iter().any(|path| path == Path::new("/project-feature")),
+                "existing worktree should be listed, got {paths:?}"
+            );
+        });
+
+        // The default (new worktree) allows editing the branch...
+        dialog.read_with(&cx, |dialog, cx| {
+            assert!(dialog.branch_editable(cx));
+        });
+        // ...but selecting an existing worktree makes the branch read-only.
+        dialog.update_in(&mut cx, |dialog, _window, cx| {
+            dialog.set_worktree_mode(WorktreeMode::Existing("/project-feature".into()), cx);
+        });
+        dialog.read_with(&cx, |dialog, cx| {
+            assert!(!dialog.branch_editable(cx));
+        });
     }
 
     async fn setup_visible_panel(

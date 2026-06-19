@@ -891,20 +891,37 @@ pub fn handle_switch_worktree(
     fallback_focused_dock: Option<DockPosition>,
     cx: &mut gpui::Context<Workspace>,
 ) {
+    switch_worktree_workspace(workspace, action, window, fallback_focused_dock, cx)
+        .detach_and_log_err(cx);
+}
+
+/// Switches the current workspace to an existing git worktree and returns the
+/// resulting workspace. Mirrors [`handle_switch_worktree`] but returns the
+/// opened workspace so callers can act on it (e.g. create an agent thread in
+/// its panel).
+pub fn switch_worktree_workspace(
+    workspace: &mut Workspace,
+    action: &zed_actions::SwitchWorktree,
+    window: &mut gpui::Window,
+    fallback_focused_dock: Option<DockPosition>,
+    cx: &mut gpui::Context<Workspace>,
+) -> Task<anyhow::Result<Entity<Workspace>>> {
     let project = workspace.project().clone();
 
     if project.read(cx).repositories(cx).is_empty() {
-        log::error!("switch_to_worktree: no git repository in the project");
-        return;
+        return Task::ready(Err(anyhow!(
+            "switch_to_worktree: no git repository in the project"
+        )));
     }
     if project.read(cx).is_via_collab() {
-        log::error!("switch_to_worktree: not supported in collab projects");
-        return;
+        return Task::ready(Err(anyhow!(
+            "switch_to_worktree: not supported in collab projects"
+        )));
     }
 
     // Guard against concurrent creation
     if workspace.active_worktree_creation().label.is_some() {
-        return;
+        return Task::ready(Err(anyhow!("a worktree switch is already in progress")));
     }
 
     let previous_state =
@@ -951,7 +968,6 @@ pub fn handle_switch_worktree(
 
         result
     })
-    .detach_and_log_err(cx);
 }
 
 async fn do_create_worktree(
